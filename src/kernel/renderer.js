@@ -1053,12 +1053,19 @@ function drawAxisBarTracks(t, x0, y0, colW, usedCols, shade){
    SVG 内部仍用谱面的 x0 / colW 坐标，再靠 marginLeft 把它推回原位 → 列严格对齐。 */
 function axisBarSvg(t, usedCols, shade){
   const colW = CW(t.len), x0 = RD.LEFT;
+  /* 窄条版：viewBox 从轨道列左边再退 PAD 起，宽度 = 轨道列 + 两侧 PAD。
+     ★ 2026-11-23 的演进：先改成了「整纸宽」，对齐是对的，但**胶囊背景跟着拉宽**，
+       看着比原来笨重。最终方案是分两层 ——
+       外层 #axisBar 取纸宽（对齐基准，靠 margin:auto 与谱面一起居中），
+       内层 .axisShell 保持这个窄条（视觉壳），用 marginLeft = AXIS_BAR_OFFSET 推到位。
+       于是「对齐」和「观感」各归各的，互不牵制。 */
   const vx = x0 - AXIS_BAR_PAD, vw = t.len * colW + AXIS_BAR_PAD * 2;
   return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="' + vx + ' 0 ' + vw + ' ' + AXIS_BAR_H +
          '" width="' + vw + '" height="' + AXIS_BAR_H + '">' + SVG_STYLE +
          ln(x0, 2, x0 + t.len * colW, 2, '#eeede8', 1) +
          drawAxisBarTracks(t, x0, 13, colW, usedCols, shade) + '</svg>';
 }
+/* 把窄条推到「与轨道列对齐」位置所需的左边距（相对纸的左边缘） */
 const AXIS_BAR_OFFSET = () => RD.LEFT - AXIS_BAR_PAD;
 
 /* ─────────────── 本模块对外出口 ─────────────── */

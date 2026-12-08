@@ -79,7 +79,9 @@ const REAL_KERNEL_MARK_END = '<\/script>';
        ⚠️ 为什么不直接 require 那边：① 本文件是 ESM、那边是 CJS；
        ② 更关键的是**那边不在 git 里**（在 kalimba-workshop/tools/，而本文件在 frontend/ 仓库），
           引它会让门禁在别人 checkout 后直接挂掉。所以只能镜像，靠这条注释维系同步。 */
-const HEAD_ANCHOR = '<title>卡林巴转谱工坊 · 简谱 → 拇指琴专用谱</title>';
+/* ★ 2026-12-08：与 tools/sync_composer.js 保持一致 —— 锚点用 </title> 结构标记，
+   不要绑标题文案（改副标题会让派生链与门禁同时断掉）。 */
+const HEAD_ANCHOR = '</title>';
 const HEAD_TAGS = [
   '<link rel="manifest" href="manifest.webmanifest">',
   '<meta name="theme-color" content="#5D4432">',

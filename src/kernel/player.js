@@ -7,7 +7,9 @@
    以及 extract_kernel.js 中登记在案的补丁（P1/P2）。
    ===================================================================== */
 
+import { $ } from './foundation.js';
 import { buildCues, cueIndexAt, cueStartAt } from './layout.js';
+import { tx } from './renderer.js';
 import { ST } from './state.js';
 
 /* ─────────────── 以下为段内原文（逐字搬运） ─────────────── */
@@ -16,6 +18,50 @@ import { ST } from './state.js';
    6. 试听：卡林巴音色合成 + 播放时逐行高亮跟随
    ===================================================================== */
 let AC = null, MASTER = null, rafId = 0, playing = false, hlRow = -1, hlBox = null;
+
+/* ---------- 播放音量（2026-12-08 用户要求）----------
+   起因：用户反馈「系统音量调到 5% 仍然震耳，得 3% 才勉强能听」——
+   说明原先的满增益（1.0）对这套音色整体偏响，而**线性百分比在低端没有分辨率**：
+   1% 和 5% 映射出来的增益几乎听不出差别，用户想在低端细调也调不动。
+   所以 0–100 用**平方曲线**映射到增益：50% → 0.25（约 −12 dB），低端才有可用档位。
+   默认 50%，存 localStorage —— 这是「耳朵的偏好」，刷新后应该还在。
+
+   ⚠️ 只驱动 MASTER（本工具的主增益），不涉及系统音量。
+   ⚠️ 离线试听探针走自己的 destination（见 pluck 的注释），不经过 MASTER，
+      所以把默认增益从 1.0 改成 0.25 不会影响音频比对基线。 */
+const VOL_KEY = 'kalimba.volume', VOL_DEFAULT = 65;
+let VOL = VOL_DEFAULT, VOL_LAST = VOL_DEFAULT;
+const VOL_PATH_ON = 'M469.333333 106.666667v810.666666a21.333333 21.333333 0 0 1-36.42 15.086667L225.833333 725.333333H53.333333a53.393333 53.393333 0 0 1-53.333333-53.333333V352a53.393333 53.393333 0 0 1 53.333333-53.333333h172.5l207.08-207.086667A21.333333 21.333333 0 0 1 469.333333 106.666667z m146.793334 296.2a21.333333 21.333333 0 0 0-3.526667 29.96 127.366667 127.366667 0 0 1 0 158.346666 21.333333 21.333333 0 0 0 33.493333 26.433334 170.733333 170.733333 0 0 0 0-211.213334 21.333333 21.333333 0 0 0-29.966666-3.526666z m212.213333-19.3A339.393333 339.393333 0 0 0 753.333333 270.666667a346.585333 346.585333 0 0 0-22.046666-20.213334 21.333333 21.333333 0 1 0-27.446667 32.666667c6.666667 5.586667 13.146667 11.553333 19.333333 17.726667C779.6 357.22 810.666667 432.22 810.666667 512s-31.066667 154.78-87.48 211.186667c-6.173333 6.173333-12.666667 12.14-19.333334 17.726666a21.333333 21.333333 0 1 0 27.446667 32.666667 346.585333 346.585333 0 0 0 22.046667-20.213333 341.706667 341.706667 0 0 0 74.98-369.793334z';
+const VOL_PATH_OFF = 'M469.333333 106.666667v810.666666a21.333333 21.333333 0 0 1-36.42 15.086667L225.833333 725.333333H53.333333a53.393333 53.393333 0 0 1-53.333333-53.333333V352a53.393333 53.393333 0 0 1 53.333333-53.333333h172.5l207.08-207.086667A21.333333 21.333333 0 0 1 469.333333 106.666667z m548.42 612.42a21.333333 21.333333 0 0 0 0-30.173334L840.833333 512l176.92-176.913333a21.333333 21.333333 0 1 0-30.173333-30.173334L810.666667 481.833333 633.753333 304.913333a21.333333 21.333333 0 0 0-30.173333 30.173334L780.5 512l-176.92 176.913333a21.333333 21.333333 0 0 0 30.173333 30.173334L810.666667 542.166667l176.913333 176.92a21.333333 21.333333 0 0 0 30.173333 0z';
+
+function volGain(p){ p = Math.max(0, Math.min(100, p)); return (p / 100) * (p / 100); }
+function volLoad(){
+  try{ const v = parseInt(localStorage.getItem(VOL_KEY), 10); if(isFinite(v)) VOL = Math.max(0, Math.min(100, v)); }
+  catch(e){}
+  if(VOL > 0) VOL_LAST = VOL;
+}
+function volSave(){ try{ localStorage.setItem(VOL_KEY, String(VOL)); }catch(e){} }
+/* smooth = 播放中改音量：直接赋 value 会产生咔哒声，用 setTargetAtTime 走一个 15ms 的斜坡 */
+function volApply(smooth){
+  if(!MASTER || !AC) return;
+  const g = volGain(VOL);
+  if(smooth && AC.currentTime > 0) MASTER.gain.setTargetAtTime(g, AC.currentTime, 0.015);
+  else MASTER.gain.value = g;
+}
+function volSyncUI(){
+  const el = $('volIn'), tx = $('volTxt'), ic = $('volIcon'), btn = $('btnVol');
+  if(!el) return;
+  el.value = String(VOL);
+  if(tx) tx.textContent = VOL + '%';
+  if(ic) ic.firstChild.setAttribute('d', VOL > 0 ? VOL_PATH_ON : VOL_PATH_OFF);
+  if(btn) btn.title = VOL > 0 ? '静音（当前 ' + VOL + '%）' : '恢复音量（上次 ' + VOL_LAST + '%）';
+}
+function volSet(p, smooth){
+  VOL = Math.max(0, Math.min(100, Math.round(p) || 0));
+  if(VOL > 0) VOL_LAST = VOL;
+  volApply(smooth); volSave(); volSyncUI();
+}
+function volToggle(){ volSet(VOL > 0 ? 0 : (VOL_LAST || VOL_DEFAULT), true); }
 let schedTimer = 0, schedRow = 0, schedCtx = null;   // 滑窗调度：定时器 / 行游标 / 本次播放上下文
 const SCHED_LOOKAHEAD = 2.5;              // 只提前 2.5s 把音排进音频图（见 schedPump）
 let starting = false;                     // 播放前的「预滚动」进行中（兼作可取消标志）
@@ -510,7 +556,8 @@ function startPlayback(grid, cues, rowSec, total, from){
      6 音和弦 0.71（全部削波样本 0）—— 离 1.0 还有余量，安全阀本来就不介入。
      若将来真要过载保护，请用「按同时音数分级降增益」这类**确定性、无延迟**的手段，
      别再挂压缩器：它的前视延迟与膝点会让播放与试听的音对不上。 */
-  MASTER = ac.createGain(); MASTER.gain.value = 1;
+  /* 初始增益按保存的音量算（volGain 的平方曲线），不是满增益 */
+  MASTER = ac.createGain(); MASTER.gain.value = volGain(VOL);
   MASTER.connect(ac.destination);
   const LEAD = START_LEAD;
   /* t0 = 曲谱第 0 秒对应的音频时刻。减掉 from 相当于「把整条曲谱往前卷 from 秒」，
@@ -578,4 +625,4 @@ async function previewNote(midi){
 }
 
 /* ─────────────── 本模块对外出口 ─────────────── */
-export { AC, FOLLOW_EASE, MASTER, NOTE_VOL, PROG, SCHED_LOOKAHEAD, START_LEAD, TAIL_BASE, TAIL_BODY, TAIL_MAX, TAIL_MIN, TAIL_PAD, acReady, ensureAC, fmtClock, followHold, followScroll, haltAudio, hlBox, hlRow, invalidatePlayback, onRedrawn, pausePlayback, play, playPos, playing, pluck, pluckTail, preRollToRow, previewNote, progCache, progDrag, progDragEnd, progDragRaf, progDragStart, progDragTitle, progFollow, progFracAt, progPlace, progSeek, progTip, progTotal, rafId, resetProgress, schedCtx, schedPump, schedRow, schedTimer, setHighlight, stageScrollbarW, startPlayback, starting, stopPlayback, syncPlayBtn, syncProg };
+export { AC, FOLLOW_EASE, MASTER, NOTE_VOL, PROG, SCHED_LOOKAHEAD, START_LEAD, TAIL_BASE, TAIL_BODY, TAIL_MAX, TAIL_MIN, TAIL_PAD, VOL, VOL_DEFAULT, VOL_KEY, VOL_LAST, VOL_PATH_OFF, VOL_PATH_ON, acReady, ensureAC, fmtClock, followHold, followScroll, haltAudio, hlBox, hlRow, invalidatePlayback, onRedrawn, pausePlayback, play, playPos, playing, pluck, pluckTail, preRollToRow, previewNote, progCache, progDrag, progDragEnd, progDragRaf, progDragStart, progDragTitle, progFollow, progFracAt, progPlace, progSeek, progTip, progTotal, rafId, resetProgress, schedCtx, schedPump, schedRow, schedTimer, setHighlight, stageScrollbarW, startPlayback, starting, stopPlayback, syncPlayBtn, syncProg, volApply, volGain, volLoad, volSave, volSet, volSyncUI, volToggle };

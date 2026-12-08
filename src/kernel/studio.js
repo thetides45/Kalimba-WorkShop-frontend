@@ -13,7 +13,7 @@ import { buildLegend, exportSvg, noteExported, pngBytesOf, renderForExport, zipS
 import { $, BPM_MAX, BPM_MIN, META_ALIAS } from './foundation.js';
 import { buildGrid, gridToJianpu } from './layout.js';
 import { decodeXmlText, midiChannelParsed, parseMidi, parseMusicXML, parseSource, tempoNote, xmlTitle } from './parser.js';
-import { invalidatePlayback, play, previewNote, resetProgress, stopPlayback, syncProg } from './player.js';
+import { invalidatePlayback, play, previewNote, rafId, resetProgress, stopPlayback, syncProg, volLoad, volSet, volSyncUI, volToggle } from './player.js';
 import { CW, RD, escAttr } from './renderer.js';
 import { ATTACH_IDS, ST, afterEdit, attachQR, attachTitleVal, baseName, dl, draftSave, draftScheduleSave, draw, kalHasUnsaved, kalSnapshot, pagedLayout, report, scoreTitle, setPagedLayoutFlag } from './state.js';
 
@@ -229,6 +229,13 @@ var KAL_SNAP = null;
       **保存失败绝不能影响制谱本身** —— 这是锦上添花的功能，不能变成新的失败点。
    ===================================================================== */
 var DRAFT_KEY = 'kalimba_tab_draft_v1';
+/* 开机那一刻是否已有草稿（深链导入据此提示「覆盖了草稿」）。
+   ⚠️ 必须在这里取快照：init 里的草稿恢复读完就会 removeItem（见 3378 行），
+      等 tryDeepLinkImport 执行时再读，永远是 null ⇒ 提示永远不出现。 */
+var HAD_DRAFT_AT_BOOT = (function(){
+  try{ var d = localStorage.getItem(DRAFT_KEY); return !!(d && d.length > 2); }
+  catch(e){ return false; }
+})();
 var DRAFT_MS  = 1200;
 var draftTimer = null;
 
@@ -304,10 +311,11 @@ window.__kalimbaHasUnsaved = function(){ return kalHasUnsaved(); };
    ⚠️ 站内制谱页（ComposerView）**不要**调它 —— 那里就是编辑态，基准必须留在「上次保存」那一刻。 */
 window.__kalimbaMarkSaved = function(){ kalMarkSaved(); };
 
-function exportJson(){
-  if(!ST.grid) return;
+/* 组装导出用的 JSON（不落盘、不清草稿）。
+   拆出来是因为「深链导入前自动备份」要用同一份数据，但**不能**带 exportJson 的收尾副作用。 */
+function jsonPayload(){
   const g = ST.grid, t = ST.tuning, opt = exportOpts();
-  const data = {
+  return {
     format: 'kalimba-tab', version: 1,
     exportedAt: new Date().toISOString(),
     title: g.meta.title,
@@ -336,13 +344,30 @@ function exportJson(){
     })),
     source: $('src').value
   };
-  const name = baseName() + '.json';
-  dl(new Blob([JSON.stringify(data, null, 2)], {type:'application/json'}), name);
+}
+
+/** 下载一份 JSON。nameSuffix 用于「-备份」这类区分，正常导出传空。 */
+function exportJson(nameSuffix){
+  if(!ST.grid) return;
+  const name = baseName() + (nameSuffix || '') + '.json';
+  dl(new Blob([JSON.stringify(jsonPayload(), null, 2)], {type:'application/json'}), name);
   noteExported('JSON（' + name + '）');
   /* 导出 = 这份内容已经落到磁盘 ⇒ 更新基准，关页面时不再提示；草稿也一并清掉
      （它存在的意义就是"还没存到文件里的东西"，既然存了就没用了） */
   kalMarkSaved();
   draftClear();
+}
+
+/** 深链导入前的自动备份：导出成「曲名-备份.json」，但**不清草稿**。
+    ⚠️ 不清草稿是有意的：自动下载可能被浏览器当成"无用户手势"拦掉，
+       那样草稿就是唯一的一份，清掉等于两头落空。 */
+function backupBeforeImport(){
+  if(!ST.grid) return '';
+  const name = baseName() + '-备份.json';
+  try{
+    dl(new Blob([JSON.stringify(jsonPayload(), null, 2)], {type:'application/json'}), name);
+    return name;
+  }catch(e){ return ''; }
 }
 
 /* ---------- JSON 导入：与顶栏「导出 json」构成闭环（2026-10-16） ----------
@@ -390,6 +415,70 @@ function importJsonText(text, name){
   const n = Array.isArray(data.rows) ? data.rows.length : null;
   jsonNote('已导入' + (name ? '：' + name : '') + '（' + (data.title || '未命名') + '）'
            + (n !== null ? ' · 原文件 ' + n + ' 行网格' : ''), false);
+}
+
+/* =====================================================================
+   OMR 深链导入：?json=<url>（2026-12-08，对接 kalimba-omr）
+   ---------------------------------------------------------------------
+   目的：把「下载 → 制谱器里选文件」两次点击压成一次 —— OMR 页点「导入制谱器」
+   直接打开本页并把谱子填好。
+
+   为什么走 importJsonText 而不再写一套解析：那条路径已经有格式校验、文件头选项
+   重建（琴型/调号/读谱方向）和重绘，复制一份必然漂移。
+
+   ⚠️ **不能**像别处那样把启动代码放在 `init();` 之后：extract_kernel.js 的补丁 P1
+      要求源码以 `init();` 结尾，放后面产物链第一步就报错。所以这里是
+      「函数定义 + 在 init() 内部末尾调用」。
+   ⚠️ fetch 跨端口取谱依赖 OMR 的 CORS 白名单（本机任意端口放行），
+      对方没放行时会走下面的失败提示，不会静默卡住。 */
+async function tryDeepLinkImport(){
+  let raw = '';
+  try{ raw = new URLSearchParams(location.search).get('json') || ''; }
+  catch(e){ return; }
+  if(!raw) return;
+
+  /* 先把参数从地址栏摘掉：刷新时不该再导一次，也不该留着一个会让别人重放的 URL。
+     用 replaceState 不动历史记录。注意只在独立页面用 —— SPA 路由下动 URL 会干扰路由器。 */
+  try{
+    const qs = new URLSearchParams(location.search);
+    qs.delete('json');
+    const rest = qs.toString();
+    history.replaceState(null, '', location.pathname + (rest ? '?' + rest : '') + location.hash);
+  }catch(e){}
+
+  /* ⚠️ 判「有没有真草稿」必须看 localStorage，而且要用**开机快照** ——
+     内核启动本来就会载入示例谱（用 #src 判会误报），而草稿在恢复后就被清掉了
+     （用实时读取则永远读不到）。详见 DRAFT_KEY 旁边的 HAD_DRAFT_AT_BOOT。 */
+  const hadDraft = HAD_DRAFT_AT_BOOT;
+
+  /* 冲突处理：先把当前谱自动导出成「曲名-备份.json」，再放新的进来（用户 2026-12-08 要求）。
+     触发条件放宽到「有草稿 **或** 本次会话改过」—— 后者覆盖"改了但还没到自动保存的点"。 */
+  let backupName = '';
+  if(hadDraft || ST.dirty){
+    backupName = backupBeforeImport();
+    /* 给浏览器一拍去启动下载。同一轮里紧接着改 DOM，有些浏览器会把下载吞掉。 */
+    await new Promise((r) => setTimeout(r, 250));
+  }
+
+  try{
+    const r = await fetch(raw, { cache: 'no-store', credentials: 'omit' });
+    if(!r.ok) throw new Error('HTTP ' + r.status);
+    const txt = await r.text();
+    /* 谱面 JSON 正常只有几十 KB；给一个上限，避免有人拿超大文件把标签页卡死 */
+    if(txt.length > 2 * 1024 * 1024) throw new Error('文件过大（超过 2MB）');
+    importJsonText(txt, 'OMR 识别结果');
+    /* 覆盖了旧内容：说清楚"旧的那份去哪了"，别让用户以为丢了 */
+    if(backupName){
+      jsonNote('已从 OMR 导入。原谱已自动导出为「' + backupName +
+        '」；若没看到下载，说明浏览器拦了自动下载，请手动点「导出 json」。', false);
+    }else if(hadDraft){
+      jsonNote('已从 OMR 导入。注意：原来自动保存的草稿已被本次导入覆盖。', false);
+    }
+  }catch(e){
+    const fold = document.getElementById('foldJson');
+    if(fold) fold.open = true;               // 失败提示在导入面板里，不展开就看不见
+    jsonNote('自动导入失败：' + e.message + '（可手动点「JSON 导入」）', true);
+  }
 }
 
 /* 导出格式弹窗的开合。焦点先落到第一个选项，键盘用户 Tab / Enter 就能走完整个流程。 */
@@ -972,6 +1061,10 @@ function init(){
   $('btnPlay').addEventListener('click', play);
   $('btnStop').addEventListener('click', stopPlayback);
   $('btnReset').addEventListener('click', () => resetProgress(true));
+  /* 播放音量：图标=静音/恢复，滑块 0–100（平方曲线映射，见 volGain 的说明） */
+  volLoad(); volSyncUI();
+  $('volIn').addEventListener('input', e => volSet(parseInt(e.target.value, 10), true));
+  $('btnVol').addEventListener('click', volToggle);
   /* 速度（BPM）：change 走「夹到 20~300 后落定」，input 只在值已经合法时才动手
      —— 详见 onBpmInput 的说明（打字中途不抢）。 */
   $('bpmIn').addEventListener('input',  onBpmInput);
@@ -990,7 +1083,9 @@ function init(){
   document.addEventListener('keydown', e => {
     if(e.key === 'Escape' && !$('expMask').hidden) closeExportDlg();
   });
-  $('btnJson').addEventListener('click', exportJson);
+  /* ⚠️ 必须包一层匿名函数调用：exportJson 现在有 nameSuffix 参数，
+     直接传函数引用会把 MouseEvent 当成后缀 → 文件名变成「曲名[object PointerEvent].json」 */
+  $('btnJson').addEventListener('click', () => exportJson());
   $('btnPrint').addEventListener('click', printScore);
 
   $('keySel').addEventListener('change', e => {
@@ -1147,9 +1242,176 @@ function init(){
      ⚠️ 必须写在 init() **内部**：`extract_kernel.js` 有个补丁 P1 要求源码**以 `init();` 结尾**
         （它要把这个调用从提取出的模块里移走）。把这行放到 init() 后面，产物链第一步会直接报错。 */
   kalMarkSaved();
+
+  /* OMR 深链导入放**最后**：此时简谱框、草稿恢复、guardRebuild/draw 都已就绪。
+     函数本身定义在外面（见 tryDeepLinkImport），这样文件仍以 `init();` 结尾。 */
+  tryDeepLinkImport();
 }
+
+/* =====================================================================
+   侧栏：拖动调宽 / 收起成竖排 rail（2026-11-23）
+   ---------------------------------------------------------------------
+   三条交互：
+     ① 拖右边缘的 gutter 改宽度（260–680px，超出夹紧）
+     ② 双击 gutter 收起；点 rail 里的项展开并跳到对应分组
+     ③ 宽度与收起状态存 localStorage —— 这是「工作环境偏好」，刷新后该还在
+
+   ⚠️ 改宽度**只动 CSS 变量 --left-w，不重绘谱面**：
+      纸宽是固定的（17 键 670 / 21 键 703），容器变宽只是让谱面重新居中
+      （#svgHost 的 margin:auto 负责）。想「收拾起后谱面变大」是另一件事，
+      要改 CW() 重排列宽，会牵连打印分页，这里刻意没做。
+
+   ⚠️ 这段必须放在 init(); **之前**：extract_kernel.js 的补丁 P1 要求源码以
+      `init();` 结尾，把它放到后面会让产物链第一步直接报错。
+   ===================================================================== */
+(function initLeftPanel(){
+  const panel = $('leftPanel'), gutter = $('leftGutter'), rail = $('leftRail');
+  if(!panel || !gutter || !rail) return;
+  const W_KEY = 'kalimba.leftW', C_KEY = 'kalimba.leftCollapsed';
+  const MIN_W = 260, MAX_W = 680;
+  /* ★ 2026-11-23：「一路往左拖」要能直接收起。
+     原来拖到 MIN_W 就夹住了，用户会觉得"划不动了、收不起来"。
+     现在两处兜住：
+       · 拖动中越界超过 COLLAPSE_OVER → 立刻收起（边拖边收，有手感）
+       · 松手时宽度还贴在最小值附近（SNAP_COLLAPSE 内）→ 也收起（拖到底松手就收） */
+  const COLLAPSE_OVER = 60, SNAP_COLLAPSE = 24;
+
+  const readNum = (k, d) => { try{ const v = parseInt(localStorage.getItem(k), 10); return isFinite(v) ? v : d; } catch(e){ return d; } };
+  const save = (k, v) => { try{ localStorage.setItem(k, String(v)); } catch(e){} };
+
+  /* 恢复上次宽度。越界的值当没有 —— 换过缩放的屏幕上可能存着 79 这种废值 */
+  const savedW = readNum(W_KEY, 0);
+  if(savedW >= MIN_W && savedW <= MAX_W) document.documentElement.style.setProperty('--left-w', savedW + 'px');
+
+  /* 宽度一变，贴在滚动条左侧的播放进度条要重新贴边（它缓存了位置）。
+     syncProg(true) = force 重算；内核还没初始化时它可能抛，吞掉 */
+  function relayoutChrome(){
+    if(typeof syncProg === 'function'){ try{ syncProg(true); }catch(e){} }
+  }
+
+  function setCollapsed(on){
+    panel.classList.toggle('collapsed', on);
+    save(C_KEY, on ? 1 : 0);
+    relayoutChrome();
+  }
+
+  const btnExpand = $('btnLeftExpand');
+  /* ★ 2026-12-08：展开按钮固定展开到 EXPAND_W，不沿用上次拖出来的宽度。
+     理由：收起是为了让开谱面，再展开时想要的是一块「能舒服看谱」的宽度，
+     而不是某个早先随手拖出来的窄值（392 / 292 都会显得挤）。
+     ⚠️ 宽度几经调整：470（原定）→ 423（视觉偏宽，减 10%）→ **400**（用户 2026-12-08 定稿）。
+     语义是**固定值**：手动拖到 600 之后收起，再点 » 仍回到 EXPAND_W。
+     若哪天想要「至少 EXPAND_W」，把下面那行换成 Math.max(EXPAND_W, 当前宽度) 即可。 */
+  const EXPAND_W = 400;
+  if(btnExpand) btnExpand.addEventListener('click', () => {
+    document.documentElement.style.setProperty('--left-w', EXPAND_W + 'px');
+    save(W_KEY, EXPAND_W);
+    setCollapsed(false);
+  });
+  if(readNum(C_KEY, 0) === 1) setCollapsed(true);
+
+  /* rail 里的跳转项：先展开，再滚到分组。侧栏自己是 overflow:auto 容器，
+     scrollIntoView 会把侧栏滚到位（页面不动，因为主区通常已在视口内） */
+  rail.querySelectorAll('.railBtn').forEach(function(b){
+    b.addEventListener('click', function(){
+      const id = b.getAttribute('data-jump');
+      /* ★ 2026-12-08：跳转项与 » 按钮**统一用 EXPAND_W 展开**。
+         原来这里只调 setCollapsed(false)，宽度沿用上次拖出来的值 ——
+         于是点 » 是 400、点「琴型调号」却是 292，同一个收起条两种行为。 */
+      document.documentElement.style.setProperty('--left-w', EXPAND_W + 'px');
+      save(W_KEY, EXPAND_W);
+      setCollapsed(false);
+      const el = id ? document.getElementById(id) : null;
+      if(el && el.scrollIntoView) el.scrollIntoView({ block:'start', behavior:'smooth' });
+    });
+  });
+
+  /* 拖动：pointer capture 保证指针移出 gutter（拖到左边）也不丢事件 */
+  /* fromCollapsed：这一趟拖动是不是从「收起态」起的步。
+     收起时只有 56px，不能按 startW 直接算 —— 内容区最小要 260，边拖边算会把内容挤成一团。
+     所以先积累 PULL_OUT 的位移，够了才真正展开，之后按常规拖动继续跟手。 */
+  const PULL_OUT = 36;
+  /* pulledOut：这一趟是不是「从收起态拉出来的」。
+     拉出来之后**不能**再套 SNAP（贴最小值就收起）那条规则 ——
+     用户刚把侧栏拽出来，一松手却因为宽度接近最小值又被吸回去，等于白拖。 */
+  let dragging = false, fromCollapsed = false, pulledOut = false, startX = 0, startW = 0, rafId = 0, pendingW = 0;
+  function applyWidth(w){
+    pendingW = w;
+    if(rafId) return;                       // 一帧只写一次变量，别在 pointermove 里反复触发重排
+    rafId = requestAnimationFrame(function(){
+      rafId = 0;
+      document.documentElement.style.setProperty('--left-w', pendingW + 'px');
+    });
+  }
+  gutter.addEventListener('pointerdown', function(e){
+    /* 收起态也能抓 —— 这是「拉出来」的唯一鼠标入口（收起后 rail 上只有 » 按钮） */
+    fromCollapsed = panel.classList.contains('collapsed');
+    dragging = true;
+    startX = e.clientX;
+    startW = panel.getBoundingClientRect().width;   // 收起时就是 56
+    try{ gutter.setPointerCapture(e.pointerId); }catch(err){}
+    document.body.classList.add('col-resizing');
+    e.preventDefault();
+  });
+  gutter.addEventListener('pointermove', function(e){
+    if(!dragging) return;
+
+    if(fromCollapsed){
+      const dx = e.clientX - startX;
+      if(dx <= PULL_OUT) return;                    // 还没拖够，保持 56px 不动（防误触）
+      fromCollapsed = false;
+      pulledOut = true;
+      /* 先同步把宽度写成最小值，再摘掉 collapsed：
+         反过来会让上次记住的宽度（比如 292）先套上去，闪一帧再变窄，看着像"抽了一下"。 */
+      document.documentElement.style.setProperty('--left-w', MIN_W + 'px');
+      setCollapsed(false);
+      startW = MIN_W;
+      startX = e.clientX;
+      applyWidth(Math.min(MAX_W, MIN_W + (dx - PULL_OUT)));
+      return;
+    }
+
+    const raw = Math.round(startW + (e.clientX - startX));
+    /* 越过最小宽度还继续往左拖 → 视为「划走」，直接收起。
+       先结束拖动状态再收起，不主动收尾会留下一个永远结束不掉的 drag
+       （body 上的 col-resizing 也撤不掉）。 */
+    if(raw < MIN_W - COLLAPSE_OVER){
+      dragging = false;
+      if(rafId){ cancelAnimationFrame(rafId); rafId = 0; }
+      try{ gutter.releasePointerCapture(e.pointerId); } catch(err){}
+      document.body.classList.remove('col-resizing');
+      setCollapsed(true);
+      return;
+    }
+    applyWidth(Math.max(MIN_W, Math.min(MAX_W, raw)));
+  });
+  function endDrag(){
+    if(!dragging) return;
+    dragging = false;
+    const wasPull = pulledOut;
+    pulledOut = false;
+    fromCollapsed = false;
+    document.body.classList.remove('col-resizing');
+    if(rafId){
+      cancelAnimationFrame(rafId); rafId = 0;
+      document.documentElement.style.setProperty('--left-w', pendingW + 'px');
+    }
+    /* 从收起态起手、但没拖过阈值 ⇒ 还是收着的，什么都不用改 */
+    if(panel.classList.contains('collapsed')) return;
+    const w = Math.round(panel.getBoundingClientRect().width);
+    /* 拖到贴着最小值就松手 → 也算「想收起」，别让用户卡在一个 260px 的窄条上。
+       ⚠️ 但「从收起态拉出来」的那趟除外：刚拽出来就被吸回去等于白拖（见 pulledOut 的说明）。 */
+    if(!wasPull && w <= MIN_W + SNAP_COLLAPSE){ setCollapsed(true); return; }
+    save(W_KEY, w);
+    relayoutChrome();
+  }
+  gutter.addEventListener('pointerup', endDrag);
+  gutter.addEventListener('pointercancel', endDrag);
+  gutter.addEventListener('dblclick', function(){ setCollapsed(true); });
+})();
+
 /* ★ P1：顶层 `init();` 已移出本模块（见离线产物末尾的显式 init() 调用）。
    否则任何 import 到本模块的代码（例如只用 renderer 的调用方）都会在加载时就去摸工作台 DOM。 */
 
 /* ─────────────── 本模块对外出口 ─────────────── */
-export { DRAFT_KEY, DRAFT_MS, KAL_SNAP, SAMPLE, SAMPLE_XML, SVG_CH_ADD, SVG_CH_DEL, applyAttach, applyImported, applyMetaOpts, applyMidiChannels, attachFillTitle, attachTimer, autoFit, closeExportDlg, currentTuning, draftClear, draftRestore, draftTimer, exportJson, exportOpts, exportPng, guardRebuild, handleJsonFile, handleMidiFile, handleXmlFile, importJsonText, inflateRaw, init, jsonNote, kalMarkSaved, midiChNameCount, midiChOptText, midiChOptionsHTML, midiChSelEls, midiChTaken, midiChsPicked, onBpmInput, openExportDlg, pngName, populateMidiChannels, printScore, rebuild, redrawForAttach, refreshMidiChOptions, renderMidiChRows, seg, segSet, setMetaLine, setPagedLayout, setTempo, syncBpm, syncEditUI, syncMidiChRows, syncMidiChSelTitles, toggleAttach, unzipMxl, zipName };
+export { DRAFT_KEY, DRAFT_MS, HAD_DRAFT_AT_BOOT, KAL_SNAP, SAMPLE, SAMPLE_XML, SVG_CH_ADD, SVG_CH_DEL, applyAttach, applyImported, applyMetaOpts, applyMidiChannels, attachFillTitle, attachTimer, autoFit, backupBeforeImport, closeExportDlg, currentTuning, draftClear, draftRestore, draftTimer, exportJson, exportOpts, exportPng, guardRebuild, handleJsonFile, handleMidiFile, handleXmlFile, importJsonText, inflateRaw, init, jsonNote, jsonPayload, kalMarkSaved, midiChNameCount, midiChOptText, midiChOptionsHTML, midiChSelEls, midiChTaken, midiChsPicked, onBpmInput, openExportDlg, pngName, populateMidiChannels, printScore, rebuild, redrawForAttach, refreshMidiChOptions, renderMidiChRows, seg, segSet, setMetaLine, setPagedLayout, setTempo, syncBpm, syncEditUI, syncMidiChRows, syncMidiChSelTitles, toggleAttach, tryDeepLinkImport, unzipMxl, zipName };

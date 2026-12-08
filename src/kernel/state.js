@@ -10,7 +10,7 @@
 import { nameOf } from './core.js';
 import { $, FILE_BAD } from './foundation.js';
 import { invalidatePlayback, onRedrawn, syncProg } from './player.js';
-import { AXIS_BAR_OFFSET, SHEET, axisBarSvg, esc, layoutRowCount, qrPathD, renderScore, rowsPerCol } from './renderer.js';
+import { AXIS_BAR_OFFSET, CW, RD, SHEET, axisBarSvg, esc, layoutRowCount, qrPathD, renderScore, rowsPerCol } from './renderer.js';
 import { DRAFT_KEY, DRAFT_MS, KAL_SNAP, draftTimer } from './studio.js';
 
 /* ─────────────── 以下为段内原文（逐字搬运） ─────────────── */
@@ -175,9 +175,18 @@ function setPagedLayoutFlag(v){ pagedLayout = v; }
 function renderAxisBar(paged){
   const bar = $('axisBar');
   if(!bar) return;
-  if(paged || !ST.grid || !ST.tuning){ bar.classList.remove('on'); bar.innerHTML = ''; return; }
-  bar.innerHTML = axisBarSvg(ST.tuning, ST.grid.usedCols, ST.st.optMark);
-  bar.style.marginLeft = AXIS_BAR_OFFSET() + 'px';   // 把裁过的轴条推回与轨道列对齐的位置
+  if(paged || !ST.grid || !ST.tuning){
+    bar.classList.remove('on'); bar.innerHTML = ''; bar.style.width = ''; return;
+  }
+  const t = ST.tuning;
+  /* 两层结构（2026-11-23）：
+     外层 #axisBar → 宽度 = 整张纸宽，靠 CSS 的 margin:auto 与谱面**同一个基准**居中；
+     内层 .axisShell → 窄条外壳（圆角/底色/投影），用 marginLeft 推到轨道列的位置。
+     这样谱面居中、侧栏收放都不会让轴条错位，同时观感还是原来那条紧凑的胶囊。 */
+  bar.innerHTML = '<div class="axisShell">' + axisBarSvg(t, ST.grid.usedCols, ST.st.optMark) + '</div>';
+  bar.style.width = (RD.LEFT + RD.RIGHT + t.len * CW(t.len)) + 'px';
+  const shell = bar.firstElementChild;
+  if(shell) shell.style.marginLeft = AXIS_BAR_OFFSET() + 'px';
   bar.classList.add('on');
 }
 
